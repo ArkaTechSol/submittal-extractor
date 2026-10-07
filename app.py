@@ -21,7 +21,7 @@ import json
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from openai import OpenAI
+from openai import AzureOpenAI
 import fitz  # PyMuPDF
 from datetime import datetime
 
@@ -295,10 +295,28 @@ async def extract_project_info(request: ProjectInfoRequest):
     try:
         logger.info(f"Extracting project info from: {request.filename}")
 
-        # Get OpenAI API key
-        openai_api_key = os.getenv("OPENAI_API_KEY")
-        if not openai_api_key:
-            raise HTTPException(500, "OPENAI_API_KEY not configured")
+        # Get Azure OpenAI configuration
+        azure_openai_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
+        azure_openai_api_key = os.getenv("AZURE_OPENAI_API_KEY")
+        azure_openai_deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT")
+        azure_openai_api_version = os.getenv(
+            "AZURE_OPENAI_API_VERSION", "2024-10-21"
+        )
+
+        missing_settings = [
+            name
+            for name, value in {
+                "AZURE_OPENAI_ENDPOINT": azure_openai_endpoint,
+                "AZURE_OPENAI_API_KEY": azure_openai_api_key,
+                "AZURE_OPENAI_DEPLOYMENT": azure_openai_deployment,
+            }.items()
+            if not value
+        ]
+        if missing_settings:
+            raise HTTPException(
+                500,
+                f"Missing Azure OpenAI configuration: {', '.join(missing_settings)}",
+            )
 
         # Decode base64
         file_bytes = base64.b64decode(request.file_content)
@@ -357,17 +375,20 @@ PDF Text (first 10 pages):
 \"\"\"
 """
 
-        # Call OpenAI
-        client = OpenAI(api_key=openai_api_key)
+        # Call the configured Azure OpenAI deployment
+        client = AzureOpenAI(
+            azure_endpoint=azure_openai_endpoint,
+            api_key=azure_openai_api_key,
+            api_version=azure_openai_api_version,
+        )
         response = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=azure_openai_deployment,
             messages=[
                 {"role": "system",
                  "content": "You are a helpful assistant that extracts project information from construction PDFs. Always return valid JSON only."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0,
-            max_tokens=500
+            max_completion_tokens=500,
         )
 
         # Parse response
