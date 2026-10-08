@@ -59,9 +59,11 @@ class SubmittalExtractor:
         self.use_ocr = use_ocr
         self.doc = None
         self.full_text = ""  # Cache for full PDF text
+        self.page_texts = []
         self.toc = []
         self.sections_with_submittals = []
         self.sections_data = []
+        self.section_source_text = {}
 
         # PRE-COMPILE ALL REGEX PATTERNS
         self._compile_patterns()
@@ -120,7 +122,7 @@ class SubmittalExtractor:
             re.compile(r'^([ivxlcdm]+)\.\s+(.+?)$'),                      # Level 10: i., ii.
         ]
 
-    def extract(self, template_path: str = None) -> Dict:
+    def extract(self, template_path: str = None, include_workbooks: bool = True) -> Dict:
         """
         Main extraction method - OPTIMIZED
 
@@ -133,6 +135,13 @@ class SubmittalExtractor:
         logger.info(f"Starting optimized extraction from: {self.pdf_path}")
 
         try:
+            self.full_text = ""
+            self.page_texts = []
+            self.toc = []
+            self.sections_with_submittals = []
+            self.sections_data = []
+            self.section_source_text = {}
+
             # Open PDF ONCE
             self.doc = fitz.open(self.pdf_path)
             logger.info(f"Opened PDF with {len(self.doc)} pages")
@@ -160,10 +169,18 @@ class SubmittalExtractor:
 
             logger.info(f"Extraction complete: {len(self.sections_with_submittals)} sections with submittals")
 
-            return {
-                "sections": self._format_sections_output(),
-                "log": self._format_log_output(template_path)
+            pages = self._build_page_records()
+            structured_sections = self._build_structured_sections(pages)
+
+            result = {
+                "structured_sections": structured_sections,
+                "pages": pages,
+                "page_count": len(self.page_texts),
             }
+            if include_workbooks:
+                result["sections"] = self._format_sections_output()
+                result["log"] = self._format_log_output(template_path)
+            return result
 
         except Exception as e:
             logger.error(f"Error during extraction: {str(e)}", exc_info=True)
@@ -178,6 +195,7 @@ class SubmittalExtractor:
         Extract all text from PDF in one go and cache it
         """
         full_text = []
+        self.page_texts = []
         for page_num in range(len(self.doc)):
             page = self.doc[page_num]
             text = page.get_text("text", sort=True)
@@ -198,6 +216,7 @@ class SubmittalExtractor:
                 except Exception as e:
                     logger.warning(f"OCR failed: {str(e)}")
 
+            self.page_texts.append(text)
             full_text.append(text)
 
         return '\n'.join(full_text)
@@ -396,12 +415,92 @@ class SubmittalExtractor:
             if rows:
                 self.sections_data.extend(rows)
                 self.sections_with_submittals.append((section_num_display, section_name))
+                self.section_source_text[self._normalize_section_code(section_num_search)] = section_text
         else:
             # Extract only paragraphs under submittal subsections - use display format
             rows = self._extract_submittal_subsection(section_num_display, section_name, section_text)
             if rows:
                 self.sections_data.extend(rows)
                 self.sections_with_submittals.append((section_num_display, section_name))
+                self.section_source_text[self._normalize_section_code(section_num_search)] = section_text
+
+    @staticmethod
+    def _normalize_section_code(value: str) -> str:
+        digits = re.sub(r'\D', '', value or '')
+        return digits[:6] if len(digits) >= 6 else digits
+
+    def _build_page_records(self) -> List[Dict]:
+        """Associate native page text with the active CSI section for later indexing."""
+        toc_by_code = {
+            self._normalize_section_code(search_code): (display_code, title)
+            for display_code, search_code, title in self.toc
+        }
+        header_pattern = re.compile(
+            r'(?:^|\n)\s*SECTION\s+(\d{2}\s+\d{2}\s+\d{2}|\d{5,6})(?:\s|$)',
+            re.MULTILINE,
+        )
+        current_code = None
+        current_title = None
+        records = []
+
+        for page_number, text in enumerate(self.page_texts, start=1):
+            for match in header_pattern.finditer(text):
+                candidate = self._normalize_section_code(match.group(1))
+                if candidate in toc_by_code:
+                    current_code = candidate
+                    current_title = toc_by_code[candidate][1]
+                    break
+
+            records.append({
+                "page_number": page_number,
+                "section_code": current_code,
+                "section_title": current_title,
+                "text": text.strip(),
+            })
+
+        return records
+
+    def _build_structured_sections(self, pages: List[Dict]) -> List[Dict]:
+        """Convert workbook-oriented rows into a stable database/API contract."""
+        page_numbers_by_code = {}
+        for page in pages:
+            code = page.get("section_code")
+            if code:
+                page_numbers_by_code.setdefault(code, []).append(page["page_number"])
+
+        sections = []
+        current = None
+        for row in self.sections_data:
+            display_code = (row.get("Section Number") or "").strip()
+            if display_code:
+                code = self._normalize_section_code(display_code)
+                page_numbers = page_numbers_by_code.get(code, [])
+                current = {
+                    "section_code": code,
+                    "display_code": display_code,
+                    "title": (row.get("Section Name") or code).strip(),
+                    "start_page": min(page_numbers) if page_numbers else None,
+                    "end_page": max(page_numbers) if page_numbers else None,
+                    "source_text": self.section_source_text.get(code, "").strip(),
+                    "requirements": [],
+                }
+                sections.append(current)
+                continue
+
+            if current is None:
+                continue
+
+            for level in range(1, 11):
+                text = (row.get(f"Level {level}") or "").strip()
+                if text:
+                    current["requirements"].append({
+                        "level": level,
+                        "order": len(current["requirements"]) + 1,
+                        "text": text,
+                    })
+                    break
+
+        return sections
 
     def _extract_section_text(self, section_num: str) -> Optional[str]:
         """

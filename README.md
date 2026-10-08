@@ -143,13 +143,16 @@ Input text is truncated to 12,000 characters. The system prompt restricts the mo
 
 | Endpoint | Method | Description | Output |
 |----------|--------|-------------|--------|
+| `/v1/extract-submittals-json` | POST | Extract database-ready sections, requirements, and page text | JSON |
 | `/extract-submittals-sections` | POST | Extract submittal content with full hierarchy | Excel workbook (one sheet per section) |
 | `/extract-submittals-log` | POST | Generate submittal log summary | Excel workbook (log format) |
 | `/extract-project-info` | POST | Extract project metadata via LLM | JSON |
 | `/create-submittal-structure` | POST | Generate complete folder structure with transmittals and cover sheets | ZIP archive |
 | `/health` | GET | Health check | JSON |
 
-All PDF endpoints accept base64-encoded PDF content in the request body.
+The JSON endpoint accepts a PDF as multipart field `file`. Set `EXTRACTOR_API_KEY`
+in Azure App Service and send the same value in the `X-API-Key` header. The legacy
+PDF endpoints accept base64-encoded PDF content in the request body.
 
 ---
 
@@ -204,6 +207,14 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
 API documentation available at `http://localhost:8000/docs`.
+
+For PlanCore integration, configure the PlanCore API App Service with:
+
+```text
+SUBMITTAL_EXTRACTOR_BASE_URL=https://<extractor-app>.azurewebsites.net/
+SUBMITTAL_EXTRACTOR_API_KEY=<same value as EXTRACTOR_API_KEY>
+SUBMITTAL_EXTRACTOR_TIMEOUT_SECONDS=900
+```
 
 ### Standalone Extraction (No API)
 

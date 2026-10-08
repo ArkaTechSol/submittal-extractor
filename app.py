@@ -2,10 +2,12 @@
 Submittal Extraction API
 FastAPI application for extracting submittals from construction spec books
 """
+import hmac
 import shutil
 
 from fastapi import Request
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, Header
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 import logging
 import time, datetime
@@ -22,7 +24,10 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from openai import AzureOpenAI
-import fitz  # PyMuPDF
+try:
+    import pymupdf as fitz  # PyMuPDF 1.24+
+except ImportError:
+    import fitz  # PyMuPDF older versions
 from datetime import datetime
 
 from extractor import SubmittalExtractor
@@ -55,7 +60,52 @@ app.add_middleware(
 
 OUTPUT_DIR = "./output"
 TEMPLATES_DIR = "./templates"
+MAX_PDF_BYTES = 500 * 1024 * 1024
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+class ExtractedRequirementResponse(BaseModel):
+    level: int
+    order: int
+    text: str
+
+
+class ExtractedSectionResponse(BaseModel):
+    section_code: str
+    display_code: str
+    title: str
+    start_page: int | None = None
+    end_page: int | None = None
+    source_text: str
+    requirements: list[ExtractedRequirementResponse]
+
+
+class ExtractedPageResponse(BaseModel):
+    page_number: int
+    section_code: str | None = None
+    section_title: str | None = None
+    text: str
+
+
+class SubmittalExtractionResponse(BaseModel):
+    filename: str
+    page_count: int
+    section_count: int
+    requirement_count: int
+    extraction_seconds: float
+    sections: list[ExtractedSectionResponse]
+    pages: list[ExtractedPageResponse]
+
+
+def _validate_api_key(provided_key: str | None) -> None:
+    configured_key = os.getenv("EXTRACTOR_API_KEY", "").strip()
+    if configured_key and (not provided_key or not hmac.compare_digest(provided_key, configured_key)):
+        raise HTTPException(status_code=401, detail="Invalid extractor API key")
+
+
+def _run_structured_extraction(temp_file_path: str) -> dict:
+    extractor = SubmittalExtractor(temp_file_path)
+    return extractor.extract(include_workbooks=False)
 
 @app.get("/")
 async def root():
@@ -68,7 +118,7 @@ async def root():
         "endpoints": {
             "health": "/health",
             "extract_excel": "/extract-submittals (returns ZIP with Excel files)",
-            "extract_json": "/extract-submittals-json (returns JSON for n8n)",
+            "extract_json": "/v1/extract-submittals-json (returns structured JSON)",
             "docs": "/docs"
         }
     }
@@ -86,6 +136,60 @@ async def health_check():
         "version": "1.0.0",
         "timestamp": time.time()
     }
+
+
+@app.post("/v1/extract-submittals-json", response_model=SubmittalExtractionResponse)
+async def extract_submittals_json(
+    file: UploadFile = File(...),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """Extract database-ready submittal sections and page text from a PDF."""
+    _validate_api_key(x_api_key)
+    filename = file.filename or "document.pdf"
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted")
+
+    started_at = time.perf_counter()
+    temp_file_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf", mode="wb") as temp_file:
+            temp_file_path = temp_file.name
+            bytes_written = 0
+            first_chunk = True
+            while chunk := await file.read(1024 * 1024):
+                if first_chunk:
+                    if not chunk.startswith(b"%PDF"):
+                        raise HTTPException(status_code=400, detail="Invalid PDF file")
+                    first_chunk = False
+                bytes_written += len(chunk)
+                if bytes_written > MAX_PDF_BYTES:
+                    raise HTTPException(status_code=413, detail="PDF exceeds the 500 MB limit")
+                temp_file.write(chunk)
+
+        if bytes_written == 0:
+            raise HTTPException(status_code=400, detail="PDF file is required")
+
+        result = await run_in_threadpool(_run_structured_extraction, temp_file_path)
+        sections = result["structured_sections"]
+        pages = result["pages"]
+        return SubmittalExtractionResponse(
+            filename=filename,
+            page_count=result["page_count"],
+            section_count=len(sections),
+            requirement_count=sum(len(section["requirements"]) for section in sections),
+            extraction_seconds=round(time.perf_counter() - started_at, 3),
+            sections=sections,
+            pages=pages,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("[JSON] Extraction failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Extraction failed: {exc}") from exc
+    finally:
+        await file.close()
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.unlink(temp_file_path)
 
 
 @app.post("/extract-submittals-sections")
