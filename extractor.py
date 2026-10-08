@@ -426,8 +426,13 @@ class SubmittalExtractor:
 
     @staticmethod
     def _normalize_section_code(value: str) -> str:
-        digits = re.sub(r'\D', '', value or '')
-        return digits[:6] if len(digits) >= 6 else digits
+        match = re.fullmatch(
+            r'\s*(\d{2})\s*(\d{2})\s*(\d{2})(\.\d+)?\s*',
+            value or '',
+        )
+        if not match:
+            return re.sub(r'\s', '', value or '')
+        return ''.join(match.group(1, 2, 3)) + (match.group(4) or '')
 
     def _build_page_records(self) -> List[Dict]:
         """Associate native page text with the active CSI section for later indexing."""
@@ -436,7 +441,7 @@ class SubmittalExtractor:
             for display_code, search_code, title in self.toc
         }
         header_pattern = re.compile(
-            r'(?:^|\n)\s*SECTION\s+(\d{2}\s+\d{2}\s+\d{2}|\d{5,6})(?:\s|$)',
+            r'(?:^|\n)\s*SECTION\s+((?:\d{2}\s+\d{2}\s+\d{2}|\d{5,6})(?:\.\d+)?)(?:\s|$)',
             re.MULTILINE,
         )
         current_code = None
@@ -515,10 +520,12 @@ class SubmittalExtractor:
 
         patterns_to_try = [section_num]
 
-        # If section number is 6 digits, also try with spaces
-        if len(section_num) == 6 and section_num.isdigit():
-            # "011100" → "01 11 00"
-            spaced = f"{section_num[0:2]} {section_num[2:4]} {section_num[4:6]}"
+        # Also try the spaced form, preserving an optional extension.
+        base_code, separator, extension = section_num.partition('.')
+        if len(base_code) == 6 and base_code.isdigit():
+            spaced = f"{base_code[0:2]} {base_code[2:4]} {base_code[4:6]}"
+            if separator:
+                spaced += f".{extension}"
             patterns_to_try.append(spaced)
 
         match = None

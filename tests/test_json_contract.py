@@ -45,6 +45,32 @@ class StructuredExtractionTests(unittest.TestCase):
         self.assertEqual("033000", result["pages"][1]["section_code"])
         self.assertIn("CAST-IN-PLACE CONCRETE", result["pages"][1]["text"])
 
+    def test_extract_preserves_extended_csi_section_codes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "extended-sections.pdf"
+            document = fitz.open()
+            first_page = document.new_page()
+            first_page.insert_text(
+                (72, 72),
+                "SECTION 07 42 13.13\nFORMED METAL WALL PANELS\n"
+                "PART 1 - GENERAL\n1.01 SUBMITTALS\nA. Product Data",
+            )
+            second_page = document.new_page()
+            second_page.insert_text(
+                (72, 72),
+                "SECTION 07 42 13.23\nCOMPOSITE MATERIAL WALL PANELS\n"
+                "PART 1 - GENERAL\n1.01 SUBMITTALS\nA. Samples",
+            )
+            document.save(pdf_path)
+            document.close()
+
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=False)
+
+        sections = {section["section_code"]: section for section in result["structured_sections"]}
+        self.assertEqual({"074213.13", "074213.23"}, set(sections))
+        self.assertEqual("074213.13", result["pages"][0]["section_code"])
+        self.assertEqual("074213.23", result["pages"][1]["section_code"])
+
 
 class JsonEndpointTests(unittest.TestCase):
     @staticmethod
