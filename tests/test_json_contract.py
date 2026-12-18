@@ -237,6 +237,23 @@ class JsonEndpointTests(unittest.TestCase):
         self.assertEqual("013300", payload["sections"][0]["section_code"])
         self.assertEqual("013300", payload["pages"][0]["section_code"])
 
+    def test_workspace_workbooks_endpoint_returns_both_workbooks(self):
+        import zipfile
+        import openpyxl
+        with patch.dict(os.environ, {"EXTRACTOR_API_KEY": "test-secret"}):
+            response = TestClient(app).post(
+                "/v1/extract-submittal-workbooks",
+                files={"file": ("sample.pdf", self._pdf_bytes(), "application/pdf")},
+                headers={"X-API-Key": "test-secret"},
+            )
+        self.assertEqual(200, response.status_code)
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            self.assertEqual({"sections.xlsx", "log.xlsx"}, set(archive.namelist()))
+            sections = openpyxl.load_workbook(io.BytesIO(archive.read("sections.xlsx")))
+            log = openpyxl.load_workbook(io.BytesIO(archive.read("log.xlsx")))
+            self.assertIn("01 33 00", sections.sheetnames)
+            self.assertIn("Submittal Resp", log.sheetnames)
+
     def test_json_endpoint_rejects_non_pdf_content(self):
         with patch.dict(os.environ, {"EXTRACTOR_API_KEY": "test-secret"}):
             response = TestClient(app).post(

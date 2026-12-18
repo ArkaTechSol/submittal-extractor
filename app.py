@@ -138,6 +138,59 @@ async def health_check():
     }
 
 
+async def _copy_pdf_upload(file: UploadFile, destination):
+    bytes_written = 0
+    while chunk := await file.read(1024 * 1024):
+        if bytes_written == 0 and not chunk.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail="Invalid PDF file")
+        bytes_written += len(chunk)
+        if bytes_written > MAX_PDF_BYTES:
+            raise HTTPException(status_code=413, detail="PDF exceeds the 500 MB limit")
+        destination.write(chunk)
+    if bytes_written == 0:
+        raise HTTPException(status_code=400, detail="PDF file is required")
+
+
+def _build_workspace_workbooks(pdf_path: str) -> BytesIO:
+    template = Path(__file__).parent / "templates" / "SubmittalLog.xlsx"
+    result = SubmittalExtractor(pdf_path).extract(template_path=str(template) if template.exists() else None)
+    output = BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, workbook in (("sections.xlsx", result["sections"]), ("log.xlsx", result["log"])):
+            content = BytesIO()
+            workbook.save(content)
+            archive.writestr(name, content.getvalue())
+    output.seek(0)
+    return output
+
+
+@app.post("/v1/extract-submittal-workbooks")
+async def extract_submittal_workbooks(
+    file: UploadFile = File(...),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """Return both workspace workbooks from one streamed PDF upload and extraction."""
+    temp_file_path = None
+    try:
+        _validate_api_key(x_api_key)
+        if not (file.filename or "document.pdf").lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail="Only PDF files are accepted")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf", mode="wb") as temp_file:
+            temp_file_path = temp_file.name
+            await _copy_pdf_upload(file, temp_file)
+        output = await run_in_threadpool(_build_workspace_workbooks, temp_file_path)
+        return StreamingResponse(output, media_type="application/zip")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("[WORKBOOKS] Extraction failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Extraction failed: {exc}") from exc
+    finally:
+        await file.close()
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.unlink(temp_file_path)
+
+
 @app.post("/v1/extract-submittals-json", response_model=SubmittalExtractionResponse)
 async def extract_submittals_json(
     file: UploadFile = File(...),
@@ -154,20 +207,7 @@ async def extract_submittals_json(
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf", mode="wb") as temp_file:
             temp_file_path = temp_file.name
-            bytes_written = 0
-            first_chunk = True
-            while chunk := await file.read(1024 * 1024):
-                if first_chunk:
-                    if not chunk.startswith(b"%PDF"):
-                        raise HTTPException(status_code=400, detail="Invalid PDF file")
-                    first_chunk = False
-                bytes_written += len(chunk)
-                if bytes_written > MAX_PDF_BYTES:
-                    raise HTTPException(status_code=413, detail="PDF exceeds the 500 MB limit")
-                temp_file.write(chunk)
-
-        if bytes_written == 0:
-            raise HTTPException(status_code=400, detail="PDF file is required")
+            await _copy_pdf_upload(file, temp_file)
 
         result = await run_in_threadpool(_run_structured_extraction, temp_file_path)
         sections = result["structured_sections"]
