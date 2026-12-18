@@ -116,6 +116,62 @@ class StructuredExtractionTests(unittest.TestCase):
         self.assertIn("liner data", " ".join(r["text"] for r in sections["02574"]["requirements"]))
         self.assertIn("product data", " ".join(r["text"] for r in sections["102113.16"]["requirements"]))
 
+    def test_wrapped_part_reference_does_not_end_existing_submittal_block(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "wrapped-reference.pdf"
+            with fitz.open() as document:
+                document.new_page().insert_text(
+                    (72, 72),
+                    "SECTION 087100\nDOOR HARDWARE\nPART 1 - GENERAL\n1.5 SUBMITTALS\n"
+                    "A. Submit hardware data for maintenance specified in\nPart 3.\n"
+                    "B. Submittal Sequence and Coordination: See the General Conditions.\n"
+                    "PART 2 - PRODUCTS\n2.1 MATERIALS\nA. Install approved hardware.",
+                )
+                document.save(pdf_path)
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=False)
+        requirements = " ".join(item["text"] for item in result["structured_sections"][0]["requirements"])
+        self.assertIn("Submittal Sequence and Coordination", requirements)
+        self.assertNotIn("Install approved hardware", requirements)
+
+    def test_split_section_header_and_attached_forms_remain_readable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "attached-form.pdf"
+            with fitz.open() as document:
+                document.new_page().insert_text(
+                    (72, 72),
+                    "SECTION\n01 33 00\nSUBMITTAL PROCEDURES\nPART 1 - GENERAL\n"
+                    "1.1 SUBMITTALS\nA. Submit product data.\nEND OF SECTION\n"
+                    "Attachment: Substitution Request Form\nFORM 013301\nA. Attach comparison chart.",
+                )
+                document.new_page().insert_text((72, 72), "SECTION 03 30 00\nCONCRETE\n1.1 SUBMITTALS\nA. Submit mix designs.")
+                document.save(pdf_path)
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=False)
+        sections = {section["section_code"]: section for section in result["structured_sections"]}
+        requirements = " ".join(item["text"] for item in sections["013300"]["requirements"])
+        self.assertIn("Submit product data", requirements)
+        self.assertIn("Attach comparison chart", requirements)
+        self.assertNotIn("Submit mix designs", requirements)
+        self.assertEqual("013300", result["pages"][0]["section_code"])
+
+    def test_provide_ordinary_work_per_contract_documents_is_not_a_submission(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "non-submittal.pdf"
+            with fitz.open() as document:
+                document.new_page().insert_text(
+                    (72, 72),
+                    "SECTION 012000\nMEASUREMENT AND PAYMENT\nPART 1 - GENERAL\n"
+                    "1.3 ADMINISTRATIVE REQUIREMENTS\nA. Provide a completely functional system in accordance with the Contract Documents.",
+                )
+                document.new_page().insert_text(
+                    (72, 72),
+                    "SECTION 16010\nELECTRICAL REQUIREMENTS\nPART 1 - GENERAL\n"
+                    "1.3 QUALITY ASSURANCE\nA. Furnish written certification from the manufacturer.",
+                )
+                document.save(pdf_path)
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=False)
+        self.assertEqual(["16010"], [section["section_code"] for section in result["structured_sections"]])
+        self.assertIn("written certification", " ".join(r["text"] for r in result["structured_sections"][0]["requirements"]))
+
     def test_extract_preserves_extended_csi_section_codes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             pdf_path = Path(temp_dir) / "extended-sections.pdf"

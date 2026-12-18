@@ -34,15 +34,22 @@ class SubmittalExtractor:
     # Section identifiers appear on every page of some specification books. A
     # repeated identifier is a page header, not the start of the next section.
     SECTION_CODE = r"(?:\d{2}[ \t]+\d{2}[ \t]+\d{2}|\d{4}[ \t]+\d|\d{2}[ \t]+\d{3}|\d{5,6})(?:\.\d+)?"
+    # A PDF may extract SECTION and its number on separate lines.
+    SECTION_SEPARATOR = r"(?:[ \t]+|[ \t]*\r?\n[ \t]*)"
     SECTION_BOUNDARY = re.compile(
-        rf"^[ \t]*(?:(END OF SECTION)(?:[ \t]+({SECTION_CODE}))?|SECTION[ \t]+({SECTION_CODE}))"
+        rf"^[ \t]*(?:(END OF SECTION)(?:[ \t]+({SECTION_CODE}))?|SECTION{SECTION_SEPARATOR}({SECTION_CODE}))"
         r"(?=[ \t\r\n–—-]|$)[^\n]*$", re.MULTILINE,
     )
+    # Attached forms can follow an END OF SECTION marker before the next section.
+    SECTION_ATTACHMENT = re.compile(r"^[ \t]*(?:ATTACHMENTS?|APPENDIX|APPENDICES|EXHIBITS?|FORMS?)\b", re.MULTILINE | re.IGNORECASE)
     # Requests also occur under DESCRIPTION, QUALITY ASSURANCE, etc. Preserve
     # the original clauses and their hierarchy for downstream classification.
     SUBMISSION_DIRECTIVE = re.compile(
         r"\bsubmit(?:ted)?\b|"
-        r"\b(?:provide|furnish|deliver|transmit)\b[^.!?]{0,160}"
+        r"\b(?:provide|furnish|deliver|transmit)\b"
+        # Stop at language that refers to another document or a specified product,
+        # rather than treating the reference as the object to be submitted.
+        r"(?:(?!\b(?:in accordance with|according to|as shown|as specified|compl(?:y|ies|ying) with|match(?:es|ing)?|per)\b)[^.!?]){0,160}"
         r"\b(?:certifications?|certificates?|shop drawings?|product data|catalog(?:ue)? data|"
         r"cutsheets?|cut sheets?|test reports?|samples?|reports?|document(?:ation|s)|manuals?)\b",
         re.IGNORECASE,
@@ -90,7 +97,7 @@ class SubmittalExtractor:
         # Section header pattern - matches SECTION followed by numbers (with or without spaces)
         # Examples: "SECTION 011100" or "SECTION 01 11 00"
         self.section_header_pattern = re.compile(
-            rf'SECTION[ \t]+({self.SECTION_CODE})(?=[ \t\r\n–—-]|$)',
+            rf'SECTION{self.SECTION_SEPARATOR}({self.SECTION_CODE})(?=[ \t\r\n–—-]|$)',
             re.IGNORECASE
         )
 
@@ -127,7 +134,7 @@ class SubmittalExtractor:
         # Level 10: i., ii., iii. (subparagraphs)
 
         self.hierarchy_patterns = [
-            re.compile(r'^PART\s+\d+\s*[-–—]?\s*(.*)$', re.IGNORECASE),  # Level 1: PART 1
+            re.compile(r'^(?i:PART)[ \t]+\d+(?:[ \t]*[-–—:][ \t]*.+|[ \t]+[A-Z].*)?[ \t]*$'),  # Level 1: PART 1
             re.compile(r'^(\d+\.\d+)\s*[-–]?\s*(.+?)$'),                  # Level 2: 1.01, 1.3, 1.3 - TEXT
             re.compile(r'^([A-Z])\.\s*(.+?)$'),                           # Level 3: A., A.Text (requires dot)
             re.compile(r'^(\d{1,2})\.\s+(.+?)$'),                         # Level 4: 1., 2., ..., 99. (1-2 digits only)
@@ -366,7 +373,7 @@ class SubmittalExtractor:
         # Pattern to match SECTION headers
         # Matches: SECTION 01 33 00 or SECTION 013300
         section_pattern = re.compile(
-            rf'(?:^|\n)\s*SECTION[ \t]+({self.SECTION_CODE})(?=[ \t\r\n–—-]|$)\s*[-–]?\s*(.+?)(?=\n|$)',
+            rf'(?:^|\n)\s*SECTION{self.SECTION_SEPARATOR}({self.SECTION_CODE})(?=[ \t\r\n–—-]|$)\s*[-–]?\s*(.+?)(?=\n|$)',
             re.MULTILINE | re.IGNORECASE
         )
 
@@ -562,6 +569,12 @@ class SubmittalExtractor:
             if end_marker:
                 normalized_end = self._normalize_section_code(end_code) if end_code else None
                 if not normalized_end or normalized_end == code or code.startswith(normalized_end + "."):
+                    next_boundary = self.SECTION_BOUNDARY.search(self.full_text, match.end())
+                    trailing_end = next_boundary.start() if next_boundary else len(self.full_text)
+                    if self.SECTION_ATTACHMENT.search(self.full_text, match.end(), trailing_end):
+                        # These forms and exhibits belong to the section even when
+                        # they follow its formal end marker.
+                        continue
                     chunks.append(self.full_text[start:match.start()])
                     return "".join(chunks).strip()
                 continue
@@ -731,11 +744,6 @@ class SubmittalExtractor:
         For sections with "SUBMITTAL" in the name
         """
         rows = []
-        lines = section_text.split('\n')
-
-        # FIXED: Merge multi-line subsection headings
-        lines = self._merge_multiline_subsections(lines)
-
         # First row with section info
         first_row = {
             'Section Number': section_num,
@@ -745,27 +753,13 @@ class SubmittalExtractor:
             first_row[f'Level {i}'] = ''
         rows.append(first_row)
 
-        # Process lines - find section start
-        section_started = False
-        section_lines = []
-
-        for line in lines:
-            if not line:
-                continue
-
-            # Check if section header
-            if self.section_header_pattern.search(line):
-                section_started = True
-                continue
-
-            if not section_started:
-                continue
-
-            # Skip section name line
-            if line.upper().strip() == section_name.upper():
-                continue
-
-            section_lines.append(line)
+        # The extracted text starts at the section header, which can span more
+        # than one line. Remove that heading only; body references to other
+        # sections remain part of the original requirements.
+        header = self.SECTION_BOUNDARY.match(section_text)
+        body = section_text[header.end():] if header and header.group(3) else section_text
+        section_lines = [line for line in self._merge_multiline_subsections(body.split('\n'))
+                         if line and line.upper().strip() != section_name.upper()]
 
         # FIXED: Merge continuation lines
         merged_items = self._merge_continuation_lines(section_lines)
