@@ -45,6 +45,54 @@ class StructuredExtractionTests(unittest.TestCase):
         self.assertEqual("033000", result["pages"][1]["section_code"])
         self.assertIn("CAST-IN-PLACE CONCRETE", result["pages"][1]["text"])
 
+    def test_repeated_section_headers_keep_later_submittals_and_stop_at_next_section(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "repeated-headers.pdf"
+            with fitz.open() as document:
+                for text in (
+                    "SECTION 03300\nCAST-IN-PLACE CONCRETE\nPART 1 - GENERAL\n1.01 SUMMARY\nA. Concrete work.",
+                    "SECTION 03300\n1.04 SUBMITTALS\nA. Submit proposed mix designs.",
+                    "SECTION 03300\nB. Submit mill test certificates.\nEND OF SECTION 03300",
+                    "SECTION 05500\nMISCELLANEOUS METALS\n1.01 SUBMITTALS\nA. Submit metal shop drawings.",
+                ):
+                    document.new_page().insert_text((72, 72), text)
+                document.save(pdf_path)
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=True)
+
+        sections = {section["section_code"]: section for section in result["structured_sections"]}
+        concrete = " ".join(item["text"] for item in sections["03300"]["requirements"])
+        self.assertIn("proposed mix designs", concrete)
+        self.assertIn("mill test certificates", concrete)
+        self.assertNotIn("metal shop drawings", concrete)
+        self.assertIn("03300", result["sections"].sheetnames)
+        self.assertIn("05500", result["sections"].sheetnames)
+
+    def test_submission_directives_outside_named_submittal_heading_keep_context_and_details(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "fire-protection.pdf"
+            with fitz.open() as document:
+                document.new_page().insert_text(
+                    (72, 72),
+                    "SECTION 211314 - FIRE PROTECTION\nPART 1 - GENERAL\n"
+                    "1.2 DESCRIPTION\nA. Install piping properly.\n"
+                    "B. Submit catalog data on the following:\n1. Valves.\n2. Backflow preventers.\n"
+                    "C. Clean work area.\n1.3 QUALITY ASSURANCE\n"
+                    "A. Contractor qualification statement shall be submitted with shop drawings.",
+                )
+                document.save(pdf_path)
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=True)
+
+        section = result["structured_sections"][0]
+        text = " ".join(item["text"] for item in section["requirements"])
+        self.assertEqual("211314", section["section_code"])
+        self.assertIn("1.2 DESCRIPTION", text)
+        self.assertIn("Submit catalog data", text)
+        self.assertIn("Backflow preventers", text)
+        self.assertIn("qualification statement", text)
+        self.assertNotIn("Clean work area", text)
+        self.assertNotIn("Install piping properly", text)
+        self.assertIn("21 13 14", result["sections"].sheetnames)
+
     def test_extract_preserves_extended_csi_section_codes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             pdf_path = Path(temp_dir) / "extended-sections.pdf"

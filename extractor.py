@@ -31,6 +31,23 @@ class SubmittalExtractor:
     - Handles multi-line subsection headings
     """
 
+    # Section identifiers appear on every page of some specification books. A
+    # repeated identifier is a page header, not the start of the next section.
+    SECTION_CODE = r"(?:\d{2}[ \t]+\d{2}[ \t]+\d{2}|\d{5,6})(?:\.\d+)?"
+    SECTION_BOUNDARY = re.compile(
+        rf"^[ \t]*(?:(END OF SECTION)(?:[ \t]+({SECTION_CODE}))?|SECTION[ \t]+({SECTION_CODE}))"
+        r"(?=[ \t\r\n–—-]|$)[^\n]*$", re.MULTILINE,
+    )
+    # Requests also occur under DESCRIPTION, QUALITY ASSURANCE, etc. Preserve
+    # the original clauses and their hierarchy for downstream classification.
+    SUBMISSION_DIRECTIVE = re.compile(
+        r"\bsubmit(?:ted)?\b|"
+        r"\b(?:provide|furnish|deliver|transmit)\b[^.!?]{0,160}"
+        r"\b(?:certifications?|certificates?|shop drawings?|product data|catalog(?:ue)? data|"
+        r"cutsheets?|cut sheets?|test reports?|samples?|reports?|document(?:ation|s)|manuals?)\b",
+        re.IGNORECASE,
+    )
+
     # Submittal section keywords
     SUBMITTAL_KEYWORDS = [
         "ACTION SUBMITTALS",
@@ -508,76 +525,32 @@ class SubmittalExtractor:
         return sections
 
     def _extract_section_text(self, section_num: str) -> Optional[str]:
-        """
-        Extract section text from cached full_text using boundaries
-        FIXED: Only match section headers at line start (with optional leading whitespace)
-        FIXED: Only match "SECTION" in uppercase to avoid false matches with "Section" in text
-        FIXED: Handle section numbers with spaces (e.g., "01 11 00") and without (e.g., "011100")
-        """
-        # Try both formats:
-        # 1. Without spaces: "SECTION 011100"
-        # 2. With spaces: "SECTION 01 11 00" (if section_num is 6 digits)
-
-        patterns_to_try = [section_num]
-
-        # Also try the spaced form, preserving an optional extension.
-        base_code, separator, extension = section_num.partition('.')
-        if len(base_code) == 6 and base_code.isdigit():
-            spaced = f"{base_code[0:2]} {base_code[2:4]} {base_code[4:6]}"
-            if separator:
-                spaced += f".{extension}"
-            patterns_to_try.append(spaced)
-
-        match = None
-        matched_pattern = None
-
-        for pattern_num in patterns_to_try:
-            # Find section start - must be at beginning of line (with optional spaces)
-            # Pattern: start of string OR newline, then optional spaces, then SECTION (uppercase)
-            section_pattern = rf'(?:^|\n)\s*SECTION\s+{re.escape(pattern_num)}(?:\s|$|\n)'
-            match = re.search(section_pattern, self.full_text, re.MULTILINE)  # NO re.IGNORECASE!
-
-            if match:
-                matched_pattern = pattern_num
-                logger.debug(f"Found section {section_num} using pattern '{pattern_num}'")
-                break
-
-        if not match:
+        """Find the complete section, ignoring its repeated page headers."""
+        code = self._normalize_section_code(section_num)
+        start = None
+        chunks = []
+        for match in self.SECTION_BOUNDARY.finditer(self.full_text):
+            end_marker, end_code, header_code = match.groups()
+            if start is None:
+                if header_code and self._normalize_section_code(header_code) == code:
+                    start = match.start()
+                continue
+            if end_marker:
+                if not end_code or self._normalize_section_code(end_code) == code:
+                    chunks.append(self.full_text[start:match.start()])
+                    return "".join(chunks).strip()
+                continue
+            if self._normalize_section_code(header_code) != code:
+                chunks.append(self.full_text[start:match.start()])
+                return "".join(chunks).strip()
+            # Keep the first heading and the content on every following page;
+            # remove only the identical section identifier on continuation pages.
+            chunks.append(self.full_text[start:match.start()])
+            start = match.end()
+        if start is None:
             return None
-
-        # Find the actual start of "SECTION" text (skip leading newline/spaces)
-        start_pos = match.start()
-        while start_pos < len(self.full_text) and self.full_text[start_pos] in '\n ':
-            start_pos += 1
-
-        # Find next section or end
-        # Look for next SECTION at line start (uppercase only)
-        # Try both formats: 5 or 6 digits
-        next_section_pattern = r'(?:^|\n)\s*SECTION\s+\d{5,6}'  # Without spaces: 5-6 digits
-        next_section_match = re.search(next_section_pattern, self.full_text[start_pos + 1:], re.MULTILINE)
-
-        # Also try with spaces
-        next_section_pattern_spaced = r'(?:^|\n)\s*SECTION\s+\d{2}\s+\d{2}\s+\d{2}'
-        next_section_match_spaced = re.search(next_section_pattern_spaced, self.full_text[start_pos + 1:], re.MULTILINE)
-
-        # Use whichever is found first
-        if next_section_match and next_section_match_spaced:
-            if next_section_match.start() < next_section_match_spaced.start():
-                next_section_match = next_section_match
-            else:
-                next_section_match = next_section_match_spaced
-        elif next_section_match_spaced:
-            next_section_match = next_section_match_spaced
-
-        if next_section_match:
-            end_pos = start_pos + 1 + next_section_match.start()
-            # Skip leading whitespace of next section
-            while end_pos > start_pos and self.full_text[end_pos - 1] in '\n ':
-                end_pos -= 1
-        else:
-            end_pos = len(self.full_text)
-
-        return self.full_text[start_pos:end_pos]
+        chunks.append(self.full_text[start:])
+        return "".join(chunks).strip()
 
     def _merge_multiline_subsections(self, lines: List[str]) -> List[str]:
         """
@@ -789,129 +762,43 @@ class SubmittalExtractor:
 
     def _extract_submittal_subsection(self, section_num: str, section_name: str,
                                       section_text: str) -> List[Dict]:
-        """
-        FIXED: Extract only paragraphs under submittal subsections until next subsection
-        For sections WITHOUT "SUBMITTAL" in the name
-        """
-        rows = []
-        lines = section_text.split('\n')
+        """Extract named submittal blocks and explicit submission clauses elsewhere."""
+        lines = self._merge_multiline_subsections(section_text.split('\n'))
+        items = self._merge_continuation_lines(lines)
+        selected = set()
+        ancestors = []
+        in_submittal_subsection = False
 
-        # FIXED: Merge multi-line subsection headings
-        lines = self._merge_multiline_subsections(lines)
+        for index, item in enumerate(items):
+            level = item['level']
+            while ancestors and items[ancestors[-1]]['level'] >= level:
+                ancestors.pop()
+            if level <= 2:
+                in_submittal_subsection = level == 2 and 'SUBMITTAL' in item['text'].upper()
+            if in_submittal_subsection:
+                selected.add(index)
+            elif level > 2 and self.SUBMISSION_DIRECTIVE.search(item['text']):
+                # Keep the context of the instruction and its subordinate details,
+                # e.g. "Submit catalog data on the following:" and its numbered list.
+                selected.update(ancestors)
+                selected.add(index)
+                next_index = index + 1
+                while next_index < len(items) and items[next_index]['level'] > level:
+                    selected.add(next_index)
+                    next_index += 1
+            ancestors.append(index)
 
-        # FIXED: Check if there's a Level 2 subsection with SUBMITTAL keyword (UPPERCASE only)
-        # Must match pattern like "1.03 SUBMITTALS" or "1.3 - SUBMITTALS" or "1.3 FORM OF SUBMITTALS"
-        has_submittal_subsection = False
-        for line in lines:
-            level_2_match = self.hierarchy_patterns[1].match(line)  # Level 2 pattern
-            if level_2_match:
-                subsection_num = level_2_match.group(1)
-                subsection_text = level_2_match.group(2)
-
-                # CRITICAL FIX: Check if "SUBMITTAL" appears in UPPERCASE in the subsection text
-                # This filters out lowercase "submittals" in regular text like "reviewing submittals"
-                if 'SUBMITTAL' in subsection_text:  # Must be uppercase
-                    has_submittal_subsection = True
-                    logger.debug(f"Found SUBMITTAL subsection in {section_num}: {subsection_num} {subsection_text}")
-                    break
-
-        if not has_submittal_subsection:
+        if not selected:
             return []
 
-        # First row
-        first_row = {
-            'Section Number': section_num,
-            'Section Name': section_name,
-        }
-        for i in range(1, 11):
-            first_row[f'Level {i}'] = ''
-        rows.append(first_row)
-
-        # NEW APPROACH: Scan entire section and extract ALL submittal subsections
-        # even if they're not consecutive
-        in_submittal_subsection = False
-        subsection_lines = []
-
-        for line in lines:
-            if not line or len(line) < 3:
-                continue
-
-            # Check if this line is a subsection heading (Level 2)
-            level_2_match = self.hierarchy_patterns[1].match(line)
-
-            if level_2_match:
-                subsection_num = level_2_match.group(1)
-                subsection_text = level_2_match.group(2)
-
-                # Check if this is a SUBMITTAL subsection
-                is_submittal_subsection = 'SUBMITTAL' in subsection_text
-
-                if in_submittal_subsection:
-                    # We were in a submittal subsection
-                    # Process the previous one before starting new subsection
-                    logger.debug(f"Processing previous submittal subsection in {section_num}")
-                    if subsection_lines:
-                        merged_items = self._merge_continuation_lines(subsection_lines)
-                        for item in merged_items:
-                            row = {
-                                'Section Number': '',
-                                'Section Name': '',
-                            }
-                            for i in range(1, 11):
-                                row[f'Level {i}'] = ''
-                            if item['level'] != 2:
-                                row[f'Level {item["level"]}'] = item['text']
-                                rows.append(row)
-
-                    # Clear lines for next subsection
-                    subsection_lines = []
-
-                # Now handle the new subsection
-                if is_submittal_subsection:
-                    # This is a submittal subsection - start extracting
-                    in_submittal_subsection = True
-                    logger.debug(f"Entering submittal subsection in {section_num}: {line}")
-
-                    # Add the subsection heading as Level 2
-                    row = {
-                        'Section Number': '',
-                        'Section Name': '',
-                    }
-                    for i in range(1, 11):
-                        row[f'Level {i}'] = ''
-                    row['Level 2'] = line
-                    rows.append(row)
-                    continue
-                else:
-                    # Non-submittal subsection - skip it but keep scanning
-                    in_submittal_subsection = False
-                    logger.debug(f"Skipping non-submittal subsection in {section_num}: {line}")
-                    continue
-
-            # Collect lines if we're inside a submittal subsection
-            if in_submittal_subsection:
-                subsection_lines.append(line)
-
-        # Process last submittal subsection if any
-        if subsection_lines:
-            logger.debug(f"Processing last submittal subsection in {section_num}")
-            merged_items = self._merge_continuation_lines(subsection_lines)
-
-            # Create rows from merged items
-            for item in merged_items:
-                row = {
-                    'Section Number': '',
-                    'Section Name': '',
-                }
-                for i in range(1, 11):
-                    row[f'Level {i}'] = ''
-
-                # Skip Level 2 (subsection headings) as they're already added
-                if item['level'] != 2:
-                    row[f'Level {item["level"]}'] = item['text']
-                    rows.append(row)
-
-        logger.debug(f"Extracted {len(rows)} rows from submittal subsection in {section_num}")
+        rows = [{'Section Number': section_num, 'Section Name': section_name}]
+        for index in sorted(selected):
+            item = items[index]
+            rows.append({'Section Number': '', 'Section Name': '', f'Level {item["level"]}': item['text']})
+        # The structured JSON reader and the Excel exporter share this same row format.
+        for row in rows:
+            for level in range(1, 11):
+                row.setdefault(f'Level {level}', '')
         return rows
 
     def _clean_line(self, line: str) -> str:
