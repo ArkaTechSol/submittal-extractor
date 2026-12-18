@@ -33,7 +33,7 @@ class SubmittalExtractor:
 
     # Section identifiers appear on every page of some specification books. A
     # repeated identifier is a page header, not the start of the next section.
-    SECTION_CODE = r"(?:\d{2}[ \t]+\d{2}[ \t]+\d{2}|\d{5,6})(?:\.\d+)?"
+    SECTION_CODE = r"(?:\d{2}[ \t]+\d{2}[ \t]+\d{2}|\d{4}[ \t]+\d|\d{2}[ \t]+\d{3}|\d{5,6})(?:\.\d+)?"
     SECTION_BOUNDARY = re.compile(
         rf"^[ \t]*(?:(END OF SECTION)(?:[ \t]+({SECTION_CODE}))?|SECTION[ \t]+({SECTION_CODE}))"
         r"(?=[ \t\r\n–—-]|$)[^\n]*$", re.MULTILINE,
@@ -90,7 +90,7 @@ class SubmittalExtractor:
         # Section header pattern - matches SECTION followed by numbers (with or without spaces)
         # Examples: "SECTION 011100" or "SECTION 01 11 00"
         self.section_header_pattern = re.compile(
-            r'SECTION\s+(\d{2}\s+\d{2}\s+\d{2}|\d{5,6}(?:\.\d+)?)',
+            rf'SECTION[ \t]+({self.SECTION_CODE})(?=[ \t\r\n–—-]|$)',
             re.IGNORECASE
         )
 
@@ -178,6 +178,10 @@ class SubmittalExtractor:
                 logger.warning("No sections found in TOC. Scanning PDF directly for SECTION headers...")
                 self.toc = self._scan_pdf_for_sections()
                 logger.info(f"Found {len(self.toc)} sections by scanning PDF")
+
+            # Some tables of contents use a base code for an extended section
+            # (for example 102113 for the actual 102113.16 heading).
+            self.toc = self._resolve_toc_headers(self.toc)
 
             # Process sections
             logger.info("Processing sections...")
@@ -362,7 +366,7 @@ class SubmittalExtractor:
         # Pattern to match SECTION headers
         # Matches: SECTION 01 33 00 or SECTION 013300
         section_pattern = re.compile(
-            r'(?:^|\n)\s*SECTION\s+((?:\d{2}\s+\d{2}\s+\d{2}|\d{5,6})(?:\.\d+)?)\s*[-–]?\s*(.+?)(?=\n|$)',
+            rf'(?:^|\n)\s*SECTION[ \t]+({self.SECTION_CODE})(?=[ \t\r\n–—-]|$)\s*[-–]?\s*(.+?)(?=\n|$)',
             re.MULTILINE | re.IGNORECASE
         )
 
@@ -397,6 +401,28 @@ class SubmittalExtractor:
 
         logger.info(f"Scanned PDF and found {len(sections)} sections")
         return sections
+
+    def _resolve_toc_headers(self, toc: list) -> list:
+        """Use the actual extended section identifier if the TOC lists only its base."""
+        headings = {}
+        for match in self.SECTION_BOUNDARY.finditer(self.full_text):
+            header_code = match.group(3)
+            if not header_code:
+                continue
+            code = self._normalize_section_code(header_code)
+            title = self._clean_section_name(self.full_text[match.end(3):match.end()].lstrip(" -–—\t"))
+            headings.setdefault(code, (header_code.strip(), code, title))
+
+        resolved = {}
+        for display, search, title in toc:
+            code = self._normalize_section_code(search)
+            extensions = [entry for key, entry in headings.items() if key.startswith(code + ".")] if code not in headings else []
+            if extensions:
+                for actual_display, actual_code, actual_title in extensions:
+                    resolved.setdefault(actual_code, (actual_display, actual_code, actual_title or title))
+            else:
+                resolved.setdefault(code, (display, search, title))
+        return list(resolved.values())
 
     def _clean_section_name(self, name: str) -> str:
         """Clean section name"""
@@ -457,17 +483,15 @@ class SubmittalExtractor:
             self._normalize_section_code(search_code): (display_code, title)
             for display_code, search_code, title in self.toc
         }
-        header_pattern = re.compile(
-            r'(?:^|\n)\s*SECTION\s+((?:\d{2}\s+\d{2}\s+\d{2}|\d{5,6})(?:\.\d+)?)(?:\s|$)',
-            re.MULTILINE,
-        )
         current_code = None
         current_title = None
         records = []
 
         for page_number, text in enumerate(self.page_texts, start=1):
-            for match in header_pattern.finditer(text):
-                candidate = self._normalize_section_code(match.group(1))
+            for match in self.SECTION_BOUNDARY.finditer(text):
+                if not match.group(3):
+                    continue
+                candidate = self._normalize_section_code(match.group(3))
                 if candidate in toc_by_code:
                     current_code = candidate
                     current_title = toc_by_code[candidate][1]
@@ -536,7 +560,8 @@ class SubmittalExtractor:
                     start = match.start()
                 continue
             if end_marker:
-                if not end_code or self._normalize_section_code(end_code) == code:
+                normalized_end = self._normalize_section_code(end_code) if end_code else None
+                if not normalized_end or normalized_end == code or code.startswith(normalized_end + "."):
                     chunks.append(self.full_text[start:match.start()])
                     return "".join(chunks).strip()
                 continue

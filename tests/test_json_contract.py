@@ -93,6 +93,29 @@ class StructuredExtractionTests(unittest.TestCase):
         self.assertNotIn("Install piping properly", text)
         self.assertIn("21 13 14", result["sections"].sheetnames)
 
+    def test_toc_base_code_and_split_legacy_header_match_actual_spec_sections(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "toc-aliases.pdf"
+            with fitz.open() as document:
+                for text in (
+                    "TABLE OF CONTENTS\n02574 Sanitary Sewer Structure Liner\n102113 Toilet Compartments\n"
+                    "This specification manual lists the sections and their descriptions above.",
+                    "SECTION 0257 4\nSANITARY SEWER STRUCTURE LINER\nPART 1 - GENERAL\n"
+                    "1.04 SUBMITTALS\nA. Submit liner data.\nEND OF SECTION 02574",
+                    "SECTION 102113.16 - PLASTIC-LAMINATE-CLAD TOILET COMPARTMENTS\n"
+                    "PART 1 - GENERAL\n1.04 SUBMITTALS\nA. Submit product data.\nEND OF SECTION 102113",
+                ):
+                    document.new_page().insert_text((72, 72), text)
+                document.save(pdf_path)
+            result = SubmittalExtractor(str(pdf_path)).extract(include_workbooks=False)
+
+        sections = {section["section_code"]: section for section in result["structured_sections"]}
+        self.assertEqual({"02574", "102113.16"}, set(sections))
+        self.assertEqual("02574", result["pages"][1]["section_code"])
+        self.assertEqual("102113.16", result["pages"][2]["section_code"])
+        self.assertIn("liner data", " ".join(r["text"] for r in sections["02574"]["requirements"]))
+        self.assertIn("product data", " ".join(r["text"] for r in sections["102113.16"]["requirements"]))
+
     def test_extract_preserves_extended_csi_section_codes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             pdf_path = Path(temp_dir) / "extended-sections.pdf"
